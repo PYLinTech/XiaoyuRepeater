@@ -46,28 +46,28 @@ const packages = [
     runtime: '1.24+',
     path: 'go/',
     icon: 'code',
-    desc: '房间管理与不透明 metadata、使用方通道、鉴权回调与轨道订阅',
+    desc: 'Agent 动态鉴权 / 免常驻 Token 房间、disconnect、metadata 与轨道订阅',
   },
   {
     name: 'Node.js',
     runtime: '18+',
     path: 'node/',
     icon: 'javascript',
-    desc: 'ES Module，随包声明 ws 依赖',
+    desc: 'ES Module，支持 Token 鉴权房间与 Agent 控制通道（ws）',
   },
   {
     name: 'Python',
     runtime: '3.10+',
     path: 'python/',
     icon: 'terminal',
-    desc: 'asyncio + websockets，支持同步或异步回调',
+    desc: 'asyncio + websockets，支持异步/同步回调与 Token 房间',
   },
   {
     name: 'curl',
     runtime: '示例',
     path: 'curl/',
     icon: 'terminal',
-    desc: 'HTTP 控制面命令与常见错误码',
+    desc: 'HTTP 控制面命令、Token 房间示例与完整错误码',
   },
 ]
 
@@ -81,12 +81,12 @@ const steps = [
     desc: 'config.json 已写入当前地址；跨环境部署时用 XR_SERVER 覆盖。',
   },
   {
-    title: '运行示例',
-    desc: '示例创建房间并打印用户加入地址，同时保持鉴权通道在线。',
+    title: '选择鉴权模式',
+    desc: 'Agent 模式适合动态回调；Serverless 可直接创建免常驻 token 模式房间。',
   },
   {
     title: '接入业务',
-    desc: '分发房间地址，在自己的 authorize 回调中校验用户令牌。',
+    desc: '分发 ws_url / webrtc_url，按需接收事件、控制订阅或主动 disconnect。',
   },
 ]
 
@@ -131,7 +131,7 @@ onMounted(loadInfo)
             <span class="tag tag-accent">v{{ version }}</span>
           </div>
           <p class="sdk-desc">
-            控制面 SDK：创建与查询房间、透传房间 metadata、保持使用方通道、实时鉴权与订阅 WebRTC 轨道。不接触用户数据和媒体内容。
+            控制面 SDK：支持 Agent 实时动态鉴权与免常驻 Token 鉴权房间，覆盖 metadata 透传、连接事件、主动断开与 WebRTC 轨道订阅。不接触用户数据和媒体内容。
           </p>
           <div class="sdk-meta">
             <span>控制协议 v{{ protocol }}</span>

@@ -50,9 +50,12 @@ func (s *Server) handleConsumerCreateRoom(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var input struct {
-		Name            string          `json:"name"`
-		Metadata        json.RawMessage `json:"metadata"`
-		MaxParticipants int             `json:"max_participants"`
+		Name            string                `json:"name"`
+		Metadata        json.RawMessage       `json:"metadata"`
+		MaxParticipants int                   `json:"max_participants"`
+		AuthMode        string                `json:"auth_mode"`
+		JoinTokens      []hub.JoinTokenOption `json:"join_tokens"`
+		IdleTTLSeconds  int                   `json:"idle_ttl_seconds"`
 	}
 	if err := decodeJSON(w, r, &input, maxConsumerBody); err != nil {
 		writeErrorCode(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -69,6 +72,9 @@ func (s *Server) handleConsumerCreateRoom(w http.ResponseWriter, r *http.Request
 		Name:            input.Name,
 		Metadata:        input.Metadata,
 		MaxParticipants: input.MaxParticipants,
+		AuthMode:        input.AuthMode,
+		JoinTokens:      input.JoinTokens,
+		IdleTTLSeconds:  input.IdleTTLSeconds,
 	})
 	s.keyMu.Unlock()
 	if hubErr != nil {
@@ -91,7 +97,7 @@ func (s *Server) handleConsumerCreateRoom(w http.ResponseWriter, r *http.Request
 		response["webrtc_path"] = rtcPath
 		response["webrtc_url"] = s.publicWSURL(r, rtcPath)
 	}
-	s.log.Info("使用方创建房间", "room_id", room.ID, "key_id", key.ID, "name", room.Name)
+	s.log.Info("使用方创建房间", "room_id", room.ID, "key_id", key.ID, "name", room.Name, "auth_mode", room.AuthMode)
 	writeJSON(w, http.StatusCreated, response)
 }
 

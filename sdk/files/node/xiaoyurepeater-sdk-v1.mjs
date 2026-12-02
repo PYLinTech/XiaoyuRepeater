@@ -174,11 +174,34 @@ export class Client {
     return readResponse(response);
   }
 
-  createRoom({ name = "", maxParticipants = 0, metadata } = {}) {
+  createRoom({
+    name = "",
+    maxParticipants = 0,
+    metadata,
+    authMode = "",
+    joinTokens,
+    idleTtlSeconds = 0,
+  } = {}) {
     const body = {};
     if (name) body.name = name;
     if (maxParticipants) body.max_participants = maxParticipants;
     if (metadata !== undefined) body.metadata = metadata;
+    if (authMode) body.auth_mode = authMode;
+    if (Array.isArray(joinTokens) && joinTokens.length > 0) {
+      body.join_tokens = joinTokens.map((item) => {
+        const rule = { token: String(item.token ?? "") };
+        if (item.subject) rule.subject = String(item.subject);
+        const maxConnections = item.max_connections ?? item.maxConnections;
+        if (typeof maxConnections === "number" && maxConnections > 0) {
+          rule.max_connections = maxConnections;
+        }
+        if (item.replace_existing ?? item.replaceExisting) {
+          rule.replace_existing = true;
+        }
+        return rule;
+      });
+    }
+    if (idleTtlSeconds > 0) body.idle_ttl_seconds = idleTtlSeconds;
     return this.request("POST", "/v1/rooms", body);
   }
 
@@ -318,6 +341,32 @@ export class Agent {
     }
   }
 
+  async disconnect(roomId, connId, { code = 0, reason = "" } = {}) {
+    if (!roomId || !connId) {
+      throw new Error("roomId 与 connId 不能为空");
+    }
+    const ws = this.#ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      throw new DisconnectedError("使用方通道未连接");
+    }
+    const requestId = `dc_${randomUUID()}`;
+    return new Promise((resolve, reject) => {
+      this.#pending.set(requestId, { resolve, reject });
+      const cmd = {
+        type: "disconnect",
+        request_id: requestId,
+        room_id: roomId,
+        conn_id: connId,
+      };
+      if (code > 0) cmd.code = code;
+      if (reason) cmd.reason = String(reason);
+      this.#send(cmd).catch((error) => {
+        this.#pending.delete(requestId);
+        reject(error);
+      });
+    });
+  }
+
   async #runOnce() {
     const ws = new WebSocket(this.#client.agentUrl(), {
       headers: { Authorization: `Bearer ${this.#client.apiKey}` },
@@ -452,6 +501,15 @@ export class Agent {
           pending.resolve(message);
         }
         this.#dispatch("onSubscriptionsUpdated", message);
+        break;
+      }
+      case "disconnected": {
+        const pending = this.#pending.get(message.request_id);
+        if (pending) {
+          this.#pending.delete(message.request_id);
+          pending.resolve(message);
+        }
+        this.#dispatch("onDisconnected", message);
         break;
       }
       case "error": {

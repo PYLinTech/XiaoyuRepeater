@@ -104,7 +104,7 @@ X-Api-Key: <API Key>
 | --- | --- | --- |
 | `GET` | `/api/sdk/version` | 查询 SDK 元数据，无需 API Key |
 | `GET` | `/api/sdk/download` | 下载 SDK 包，无需 API Key |
-| `POST` | `/v1/rooms` | 创建房间，请求体 `{ "name": "...", "metadata": {...}, "max_participants": 20 }` |
+| `POST` | `/v1/rooms` | 创建房间：默认 `auth_mode="agent"`（配合 `/v1/agent` 动态鉴权），也支持 `auth_mode="token"` + `join_tokens` + `idle_ttl_seconds` 免常驻通道模式 |
 | `GET` | `/v1/rooms` | 列出当前密钥的房间 |
 | `GET` | `/v1/rooms/{id}` | 查询当前密钥名下的单个房间 |
 | `DELETE` | `/v1/rooms/{id}` | 关闭自己的房间；房间不存在、已关闭或不属于当前密钥时返回 404，SDK 将该情况视为成功 |
@@ -130,6 +130,7 @@ X-Api-Key: <API Key>
 | `room_closed` | 房间关闭 |
 | `track_published` / `track_unpublished` | WebRTC 轨道发布 / 结束 |
 | `subscriptions_updated` | 订阅命令确认 |
+| `disconnected` | 主动断开命令确认 |
 | `error` | 命令执行失败 |
 | `pong` | 对 JSON `ping` 的应答 |
 
@@ -139,6 +140,7 @@ X-Api-Key: <API Key>
 | --- | --- |
 | `auth_response` | 对一次 `auth_request` 的放行或拒绝 |
 | `subscriptions` | 设置某个 WebRTC 参与者的完整订阅列表 |
+| `disconnect` | 主动关闭房间内指定 WS / WebRTC 连接并释放名额 |
 | `ping` | 可选的应用层心跳；中继收到后回复 `pong` |
 
 服务端每 20 秒发送 WebSocket 协议层 Ping，客户端需正常回应 Pong；75 秒无读取活动会断开。SDK 使用的 WebSocket 客户端会自动处理协议层 Ping/Pong。
@@ -219,7 +221,7 @@ SDK 在普通断开后自动重连：初始等待 1 秒，未收到 `hello` 的�
 | `4003` | API Key 已被撤销 |
 | HTTP `401` | 握手阶段密钥无效 |
 
-其他关闭码与网络错误按可恢复处理。房间关闭时用户连接以 `4000` 关闭；升级后加入失败使用 `4004`；慢消费者使用 `1008`；服务关闭等场景使用 `1001` 等标准关闭码。
+其他关闭码与网络错误按可恢复处理。房间关闭时用户连接以 `4000` 关闭；Token 模式开启 `replace_existing` 顶替旧连接或 `disconnect` 主动断开时以 `4001` 关闭；升级后加入失败使用 `4004`；慢消费者使用 `1008`；服务关闭等场景使用 `1001` 等标准关闭码。Token 模式单令牌并发超限时握手返回 HTTP `409 token_limit_reached`。
 
 ## 安全建议
 

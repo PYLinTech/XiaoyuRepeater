@@ -52,6 +52,7 @@ type AgentHandler struct {
 	OnTrackPublished       func(ctx context.Context, agent *Agent, event TrackPublished)
 	OnTrackUnpublished     func(ctx context.Context, agent *Agent, event TrackUnpublished)
 	OnSubscriptionsUpdated func(ctx context.Context, agent *Agent, event SubscriptionsUpdate)
+	OnDisconnected         func(ctx context.Context, agent *Agent, event DisconnectedResult)
 	OnError                func(ctx context.Context, agent *Agent, event AgentError)
 	// OnDisconnect runs after a channel loss. retryIn is the delay before the
 	// next connection attempt, or 0 when the SDK is stopping terminally.
@@ -97,8 +98,9 @@ func (c *agentConn) writeJSON(value any) error {
 }
 
 type commandResult struct {
-	update SubscriptionsUpdate
-	err    error
+	update       SubscriptionsUpdate
+	disconnected DisconnectedResult
+	err          error
 }
 
 // Agent owns one auto-reconnecting agent channel for a Client.
@@ -227,7 +229,7 @@ func (a *Agent) SetSubscriptions(ctx context.Context, roomID, connID string, tra
 	}
 	// 服务端可能保留更高版本（例如使用方进程刚重启），陈旧命令未生效时带新版本重试一次
 	for attempt := 0; ; attempt++ {
-		requestID := newSubscriptionRequestID()
+		requestID := newRequestID("sub_")
 		result := make(chan commandResult, 1)
 
 		a.mu.Lock()
@@ -270,6 +272,51 @@ func (a *Agent) SetSubscriptions(ctx context.Context, roomID, connID string, tra
 			a.removePending(requestID)
 			return SubscriptionsUpdate{}, ErrDisconnected
 		}
+	}
+}
+
+// Disconnect closes a specific participant or WebRTC peer connection immediately.
+func (a *Agent) Disconnect(ctx context.Context, roomID, connID string, code int, reason string) (DisconnectedResult, error) {
+	if roomID == "" || connID == "" {
+		return DisconnectedResult{}, errors.New("roomID 与 connID 不能为空")
+	}
+	requestID := newRequestID("dc_")
+	result := make(chan commandResult, 1)
+
+	a.mu.Lock()
+	ac := a.conn
+	if ac == nil || ac.isClosed() {
+		a.mu.Unlock()
+		return DisconnectedResult{}, ErrNotConnected
+	}
+	command := DisconnectCommand{
+		Type:      "disconnect",
+		RequestID: requestID,
+		RoomID:    roomID,
+		ConnID:    connID,
+		Code:      code,
+		Reason:    reason,
+	}
+	a.pending[requestID] = result
+	a.mu.Unlock()
+
+	if err := ac.writeJSON(command); err != nil {
+		a.removePending(requestID)
+		return DisconnectedResult{}, err
+	}
+
+	select {
+	case outcome := <-result:
+		if outcome.err != nil {
+			return DisconnectedResult{}, outcome.err
+		}
+		return outcome.disconnected, nil
+	case <-ctx.Done():
+		a.removePending(requestID)
+		return DisconnectedResult{}, ctx.Err()
+	case <-ac.done:
+		a.removePending(requestID)
+		return DisconnectedResult{}, ErrDisconnected
 	}
 }
 
@@ -424,6 +471,16 @@ func (a *Agent) runOnce(ctx context.Context) (bool, error) {
 					}
 				})
 			}
+		case "disconnected":
+			var event DisconnectedResult
+			if json.Unmarshal(data, &event) == nil {
+				a.resolveDisconnected(event)
+				a.dispatch(runCtx, ac, func(ctx context.Context) {
+					if a.handler.OnDisconnected != nil {
+						a.handler.OnDisconnected(ctx, a, event)
+					}
+				})
+			}
 		case "error":
 			var event AgentError
 			if json.Unmarshal(data, &event) == nil {
@@ -527,6 +584,21 @@ func (a *Agent) resolveSubscription(event SubscriptionsUpdate) {
 	}
 }
 
+func (a *Agent) resolveDisconnected(event DisconnectedResult) {
+	a.mu.Lock()
+	result := a.pending[event.RequestID]
+	if result != nil {
+		delete(a.pending, event.RequestID)
+	}
+	a.mu.Unlock()
+	if result != nil {
+		select {
+		case result <- commandResult{disconnected: event}:
+		default:
+		}
+	}
+}
+
 func (a *Agent) rejectSubscription(event AgentError) {
 	if event.RequestID == "" {
 		return
@@ -592,10 +664,10 @@ func classifyAgentClose(err error) error {
 	return fmt.Errorf("读取使用方通道失败: %w", err)
 }
 
-func newSubscriptionRequestID() string {
+func newRequestID(prefix string) string {
 	var random [8]byte
 	if _, err := crand.Read(random[:]); err == nil {
-		return "sub_" + hex.EncodeToString(random[:])
+		return prefix + hex.EncodeToString(random[:])
 	}
-	return fmt.Sprintf("sub_%d", time.Now().UnixNano())
+	return fmt.Sprintf("%s%d", prefix, time.Now().UnixNano())
 }

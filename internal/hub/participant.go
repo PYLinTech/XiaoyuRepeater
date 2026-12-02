@@ -17,7 +17,10 @@ const (
 )
 
 type Decision struct {
-	Subject string
+	Subject         string
+	TokenID         string
+	MaxConnections  int
+	ReplaceExisting bool
 }
 
 type Participant struct {
@@ -26,6 +29,10 @@ type Participant struct {
 	RemoteAddr string
 	UserAgent  string
 	JoinedAt   time.Time
+
+	tokenID         string
+	maxConnections  int
+	replaceExisting bool
 
 	hub  *Hub
 	room *Room
@@ -46,16 +53,19 @@ type outgoing struct {
 
 func newParticipant(h *Hub, room *Room, ws *websocket.Conn, decision Decision, remoteAddr, userAgent string) *Participant {
 	return &Participant{
-		ID:         newID("c_", 6),
-		Subject:    decision.Subject,
-		RemoteAddr: remoteAddr,
-		UserAgent:  userAgent,
-		JoinedAt:   time.Now().UTC(),
-		hub:        h,
-		room:       room,
-		ws:         ws,
-		out:        make(chan outgoing, participantQueueSize),
-		done:       make(chan struct{}),
+		ID:              newID("c_", 6),
+		Subject:         decision.Subject,
+		RemoteAddr:      remoteAddr,
+		UserAgent:       userAgent,
+		JoinedAt:        time.Now().UTC(),
+		tokenID:         decision.TokenID,
+		maxConnections:  decision.MaxConnections,
+		replaceExisting: decision.ReplaceExisting,
+		hub:             h,
+		room:            room,
+		ws:              ws,
+		out:             make(chan outgoing, participantQueueSize),
+		done:            make(chan struct{}),
 	}
 }
 

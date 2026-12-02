@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"sort"
 	"sync"
@@ -10,14 +12,46 @@ import (
 	"xiaoyurepeater/internal/protocol"
 )
 
+const (
+	AuthModeAgent = "agent"
+	AuthModeToken = "token"
+
+	DefaultTokenRoomIdleTTL = 5 * time.Minute
+	MinTokenRoomIdleTTL     = 10 * time.Second
+	MaxTokenRoomIdleTTL     = 24 * time.Hour
+	MaxJoinTokensPerRoom    = 64
+	MinJoinTokenLength      = 16
+	MaxJoinTokenLength      = 256
+)
+
+// JoinTokenOption describes a caller-configured token rule for token-authenticated rooms.
+type JoinTokenOption struct {
+	Token           string `json:"token"`
+	Subject         string `json:"subject"`
+	MaxConnections  int    `json:"max_connections"`
+	ReplaceExisting bool   `json:"replace_existing"`
+}
+
+type joinTokenRule struct {
+	id              string
+	hash            [32]byte
+	subject         string
+	maxConnections  int
+	replaceExisting bool
+}
+
 type Room struct {
 	ID              string
 	Name            string
 	Metadata        json.RawMessage
 	KeyID           string
 	KeyName         string
+	AuthMode        string
+	IdleTTL         time.Duration
 	MaxParticipants int
 	CreatedAt       time.Time
+
+	tokenRules []joinTokenRule
 
 	mu           sync.RWMutex
 	participants map[string]*Participant
@@ -29,6 +63,7 @@ type Room struct {
 
 	activity     atomic.Int64
 	agentOffline atomic.Int64
+	emptySince   atomic.Int64
 	messages     atomic.Int64
 	bytes        atomic.Int64
 	rtpPackets   atomic.Int64
@@ -62,32 +97,140 @@ func (r *Room) agentOfflineAt() time.Time {
 	return time.Time{}
 }
 
-func (r *Room) addParticipant(p *Participant) *Error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return ErrRoomClosed
+func (r *Room) emptySinceAt() time.Time {
+	if ns := r.emptySince.Load(); ns > 0 {
+		return time.Unix(0, ns)
 	}
-	if len(r.participants)+len(r.peers) >= r.MaxParticipants {
-		return ErrRoomFull
-	}
-	r.participants[p.ID] = p
-	r.touch()
-	return nil
+	return time.Time{}
 }
 
-func (r *Room) addPeer(p *RTCPeer) *Error {
+func (r *Room) matchToken(raw string) (Decision, bool) {
+	if raw == "" || len(r.tokenRules) == 0 {
+		return Decision{}, false
+	}
+	sum := sha256.Sum256([]byte(raw))
+	matchedIdx := -1
+	for i := range r.tokenRules {
+		if subtle.ConstantTimeCompare(sum[:], r.tokenRules[i].hash[:]) == 1 {
+			matchedIdx = i
+		}
+	}
+	if matchedIdx < 0 {
+		return Decision{}, false
+	}
+	rule := r.tokenRules[matchedIdx]
+	return Decision{
+		Subject:         rule.subject,
+		TokenID:         rule.id,
+		MaxConnections:  rule.maxConnections,
+		ReplaceExisting: rule.replaceExisting,
+	}, true
+}
+
+type tokenCandidate struct {
+	joinedAt time.Time
+	ws       *Participant
+	rtc      *RTCPeer
+}
+
+func (r *Room) planAdmissionLocked(tokenID string, maxConnections int, replaceExisting bool) ([]*Participant, []*RTCPeer, *Error) {
+	if r.closed {
+		return nil, nil, ErrRoomClosed
+	}
+	total := len(r.participants) + len(r.peers)
+	if tokenID == "" || maxConnections <= 0 {
+		if total >= r.MaxParticipants {
+			return nil, nil, ErrRoomFull
+		}
+		return nil, nil, nil
+	}
+
+	var matches []tokenCandidate
+	for _, p := range r.participants {
+		if p.tokenID == tokenID {
+			matches = append(matches, tokenCandidate{joinedAt: p.JoinedAt, ws: p})
+		}
+	}
+	for _, p := range r.peers {
+		if p.tokenID == tokenID {
+			matches = append(matches, tokenCandidate{joinedAt: p.JoinedAt, rtc: p})
+		}
+	}
+
+	if len(matches) < maxConnections {
+		if total >= r.MaxParticipants {
+			return nil, nil, ErrRoomFull
+		}
+		return nil, nil, nil
+	}
+	if !replaceExisting {
+		return nil, nil, ErrTokenLimitReached
+	}
+
+	sort.Slice(matches, func(i, j int) bool {
+		return matches[i].joinedAt.Before(matches[j].joinedAt)
+	})
+	evictCount := len(matches) - maxConnections + 1
+	if total-evictCount >= r.MaxParticipants {
+		return nil, nil, ErrRoomFull
+	}
+
+	var evictP []*Participant
+	var evictR []*RTCPeer
+	for i := 0; i < evictCount; i++ {
+		if matches[i].ws != nil {
+			evictP = append(evictP, matches[i].ws)
+		}
+		if matches[i].rtc != nil {
+			evictR = append(evictR, matches[i].rtc)
+		}
+	}
+	return evictP, evictR, nil
+}
+
+func (r *Room) canAccept(decision Decision) *Error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, _, err := r.planAdmissionLocked(decision.TokenID, decision.MaxConnections, decision.ReplaceExisting)
+	return err
+}
+
+func (r *Room) addParticipant(p *Participant) ([]*Participant, []*RTCPeer, *Error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
-		return ErrRoomClosed
+	evictP, evictR, err := r.planAdmissionLocked(p.tokenID, p.maxConnections, p.replaceExisting)
+	if err != nil {
+		return nil, nil, err
 	}
-	if len(r.participants)+len(r.peers) >= r.MaxParticipants {
-		return ErrRoomFull
+	for _, ep := range evictP {
+		delete(r.participants, ep.ID)
+	}
+	for _, er := range evictR {
+		delete(r.peers, er.ID)
+	}
+	r.participants[p.ID] = p
+	r.emptySince.Store(0)
+	r.touch()
+	return evictP, evictR, nil
+}
+
+func (r *Room) addPeer(p *RTCPeer) ([]*Participant, []*RTCPeer, *Error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	evictP, evictR, err := r.planAdmissionLocked(p.tokenID, p.maxConnections, p.replaceExisting)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, ep := range evictP {
+		delete(r.participants, ep.ID)
+	}
+	for _, er := range evictR {
+		delete(r.peers, er.ID)
 	}
 	r.peers[p.ID] = p
+	r.emptySince.Store(0)
 	r.touch()
-	return nil
+	return evictP, evictR, nil
 }
 
 func (r *Room) removeParticipant(id string) bool {
@@ -97,6 +240,9 @@ func (r *Room) removeParticipant(id string) bool {
 		return false
 	}
 	delete(r.participants, id)
+	if len(r.participants)+len(r.peers) == 0 {
+		r.emptySince.Store(time.Now().UnixNano())
+	}
 	r.touch()
 	return true
 }
@@ -108,6 +254,9 @@ func (r *Room) removePeer(id string) bool {
 		return false
 	}
 	delete(r.peers, id)
+	if len(r.participants)+len(r.peers) == 0 {
+		r.emptySince.Store(time.Now().UnixNano())
+	}
 	r.touch()
 	return true
 }
@@ -274,12 +423,23 @@ func (r *Room) snapshot(agentOnline bool) RoomInfo {
 	r.mu.RUnlock()
 	sortParticipants(participants)
 
+	authMode := r.AuthMode
+	if authMode == "" {
+		authMode = AuthModeAgent
+	}
+	idleTTLSeconds := 0
+	if authMode == AuthModeToken && r.IdleTTL > 0 {
+		idleTTLSeconds = int(r.IdleTTL / time.Second)
+	}
+
 	return RoomInfo{
 		ID:               r.ID,
 		Name:             r.Name,
 		Metadata:         cloneMetadata(r.Metadata),
 		KeyID:            r.KeyID,
 		KeyName:          r.KeyName,
+		AuthMode:         authMode,
+		IdleTTLSeconds:   idleTTLSeconds,
 		CreatedAt:        r.CreatedAt,
 		MaxParticipants:  r.MaxParticipants,
 		ParticipantCount: len(participants),
@@ -349,6 +509,8 @@ type RoomInfo struct {
 	Metadata         json.RawMessage   `json:"metadata,omitempty"`
 	KeyID            string            `json:"key_id"`
 	KeyName          string            `json:"key_name"`
+	AuthMode         string            `json:"auth_mode"`
+	IdleTTLSeconds   int               `json:"idle_ttl_seconds,omitempty"`
 	CreatedAt        time.Time         `json:"created_at"`
 	MaxParticipants  int               `json:"max_participants"`
 	ParticipantCount int               `json:"participant_count"`

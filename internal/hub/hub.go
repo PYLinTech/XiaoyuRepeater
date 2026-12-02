@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -139,6 +140,45 @@ type RoomOptions struct {
 	Name            string
 	Metadata        json.RawMessage
 	MaxParticipants int
+	AuthMode        string
+	JoinTokens      []JoinTokenOption
+	IdleTTLSeconds  int
+}
+
+func buildTokenRules(opts []JoinTokenOption) ([]joinTokenRule, *Error) {
+	if len(opts) == 0 {
+		return nil, hError(400, "missing_join_tokens", "令牌模式房间至少需要配置 1 个接入令牌")
+	}
+	if len(opts) > MaxJoinTokensPerRoom {
+		return nil, hError(400, "too_many_join_tokens", fmt.Sprintf("单个房间最多配置 %d 个接入令牌", MaxJoinTokensPerRoom))
+	}
+	seen := make(map[[32]byte]struct{}, len(opts))
+	rules := make([]joinTokenRule, 0, len(opts))
+	for i, opt := range opts {
+		if len(opt.Token) < MinJoinTokenLength || len(opt.Token) > MaxJoinTokenLength {
+			return nil, hError(400, "invalid_join_token",
+				fmt.Sprintf("接入令牌长度需在 %d 到 %d 个字符之间", MinJoinTokenLength, MaxJoinTokenLength))
+		}
+		if strings.TrimSpace(opt.Token) != opt.Token {
+			return nil, hError(400, "invalid_join_token", "接入令牌首尾不能包含空白字符")
+		}
+		if opt.MaxConnections < 0 {
+			return nil, hError(400, "invalid_join_token", "max_connections 不能小于 0")
+		}
+		sum := sha256.Sum256([]byte(opt.Token))
+		if _, dup := seen[sum]; dup {
+			return nil, hError(400, "duplicate_join_token", "接入令牌不能重复")
+		}
+		seen[sum] = struct{}{}
+		rules = append(rules, joinTokenRule{
+			id:              fmt.Sprintf("tk_%d", i+1),
+			hash:            sum,
+			subject:         cleanString(strings.TrimSpace(opt.Subject), 64, "token-user"),
+			maxConnections:  opt.MaxConnections,
+			replaceExisting: opt.ReplaceExisting,
+		})
+	}
+	return rules, nil
 }
 
 func normalizeMetadata(raw json.RawMessage) (json.RawMessage, error) {
@@ -173,6 +213,40 @@ func (h *Hub) CreateRoom(keyID, keyName string, options RoomOptions) (RoomInfo, 
 			fmt.Sprintf("房间人数上限需要在 2 到 %d 之间", h.cfg.MaxParticipantsCap))
 	}
 
+	authMode := strings.TrimSpace(options.AuthMode)
+	if authMode == "" {
+		authMode = AuthModeAgent
+	}
+	var tokenRules []joinTokenRule
+	var idleTTL time.Duration
+	switch authMode {
+	case AuthModeAgent:
+		if len(options.JoinTokens) > 0 {
+			return RoomInfo{}, hError(400, "unexpected_join_tokens", "仅 auth_mode=token 房间支持配置 join_tokens")
+		}
+		if options.IdleTTLSeconds != 0 {
+			return RoomInfo{}, hError(400, "unexpected_idle_ttl", "仅 auth_mode=token 房间支持配置 idle_ttl_seconds")
+		}
+	case AuthModeToken:
+		var ruleErr *Error
+		tokenRules, ruleErr = buildTokenRules(options.JoinTokens)
+		if ruleErr != nil {
+			return RoomInfo{}, ruleErr
+		}
+		if options.IdleTTLSeconds == 0 {
+			idleTTL = DefaultTokenRoomIdleTTL
+		} else {
+			idleTTL = time.Duration(options.IdleTTLSeconds) * time.Second
+			if idleTTL < MinTokenRoomIdleTTL || idleTTL > MaxTokenRoomIdleTTL {
+				return RoomInfo{}, hError(400, "invalid_idle_ttl",
+					fmt.Sprintf("idle_ttl_seconds 需要在 %d 到 %d 秒之间",
+						int(MinTokenRoomIdleTTL/time.Second), int(MaxTokenRoomIdleTTL/time.Second)))
+			}
+		}
+	default:
+		return RoomInfo{}, hError(400, "invalid_auth_mode", "不支持的 auth_mode，仅支持 agent 或 token")
+	}
+
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -198,14 +272,19 @@ func (h *Hub) CreateRoom(keyID, keyName string, options RoomOptions) (RoomInfo, 
 		Metadata:        metadata,
 		KeyID:           keyID,
 		KeyName:         keyName,
+		AuthMode:        authMode,
+		IdleTTL:         idleTTL,
 		MaxParticipants: maxParticipants,
 		CreatedAt:       time.Now().UTC(),
+		tokenRules:      tokenRules,
 		participants:    make(map[string]*Participant),
 		peers:           make(map[string]*RTCPeer),
 		published:       make(map[string]*publishedTrack),
 	}
 	room.touch()
-	if h.agents[keyID] == nil {
+	if authMode == AuthModeToken {
+		room.emptySince.Store(room.CreatedAt.UnixNano())
+	} else if h.agents[keyID] == nil {
 		room.markAgentOffline()
 	}
 	h.rooms[id] = room
@@ -315,7 +394,7 @@ func (h *Hub) DisconnectAgent(keyID, reason string) {
 	agent := h.agents[keyID]
 	delete(h.agents, keyID)
 	for _, room := range h.rooms {
-		if room.KeyID == keyID {
+		if room.KeyID == keyID && room.AuthMode != AuthModeToken {
 			room.markAgentOffline()
 		}
 	}
@@ -344,7 +423,11 @@ func (h *Hub) janitor() {
 }
 
 func (h *Hub) sweep(now time.Time) {
-	var expired []*Room
+	type expiredEntry struct {
+		room   *Room
+		reason string
+	}
+	var expired []expiredEntry
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -355,6 +438,15 @@ func (h *Hub) sweep(now time.Time) {
 			delete(h.rooms, id)
 			continue
 		}
+		if room.AuthMode == AuthModeToken {
+			emptyAt := room.emptySinceAt()
+			if emptyAt.IsZero() || now.Sub(emptyAt) < room.IdleTTL {
+				continue
+			}
+			delete(h.rooms, id)
+			expired = append(expired, expiredEntry{room: room, reason: "room_idle_expired"})
+			continue
+		}
 		offlineAt := room.agentOfflineAt()
 		if offlineAt.IsZero() {
 			continue
@@ -363,17 +455,18 @@ func (h *Hub) sweep(now time.Time) {
 			continue
 		}
 		delete(h.rooms, id)
-		expired = append(expired, room)
+		expired = append(expired, expiredEntry{room: room, reason: "room_expired"})
 	}
 	h.mu.Unlock()
 
-	for _, room := range expired {
+	for _, entry := range expired {
 		h.roomsReclaimed.Add(1)
-		h.closeRoom(room, "room_expired", false)
-		h.log.Info("回收失联使用方的房间",
-			"room_id", room.ID, "key_id", room.KeyID,
-			"ttl", h.cfg.RoomOrphanTTL.String(),
-			"tracks", room.publishedCount())
+		h.closeRoom(entry.room, entry.reason, false)
+		h.log.Info("回收过期房间",
+			"room_id", entry.room.ID, "key_id", entry.room.KeyID,
+			"auth_mode", entry.room.AuthMode,
+			"reason", entry.reason,
+			"tracks", entry.room.publishedCount())
 	}
 }
 
@@ -386,7 +479,7 @@ func (h *Hub) closeRoom(room *Room, reason string, notifyAgent bool) {
 		p.closeWith(4000, reason)
 	}
 	if notifyAgent {
-		h.notifyAgent(room.KeyID, protocol.RoomClosed{
+		h.notifyRoomAgent(room, protocol.RoomClosed{
 			Type:     protocol.TypeRoomClosed,
 			RoomID:   room.ID,
 			RoomName: room.Name,
@@ -395,6 +488,29 @@ func (h *Hub) closeRoom(room *Room, reason string, notifyAgent bool) {
 		})
 	}
 	h.events.add("room_closed", eventRoomClosed(room.Name, reason), room.ID, "")
+}
+
+func extractJoinToken(query, headers map[string][]string) string {
+	for _, v := range query["token"] {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	for k, vals := range headers {
+		if !strings.EqualFold(k, "Authorization") {
+			continue
+		}
+		for _, v := range vals {
+			trimmed := strings.TrimSpace(v)
+			if len(trimmed) > 7 && strings.EqualFold(trimmed[:7], "Bearer ") {
+				tok := strings.TrimSpace(trimmed[7:])
+				if tok != "" {
+					return tok
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func (h *Hub) AuthorizeJoin(ctx context.Context, roomID, transport, remoteAddr string, query, headers map[string][]string) (*Room, Decision, *Error) {
@@ -412,6 +528,21 @@ func (h *Hub) AuthorizeJoin(ctx context.Context, roomID, transport, remoteAddr s
 	if room.isClosed() {
 		return nil, Decision{}, ErrRoomClosed
 	}
+
+	if room.AuthMode == AuthModeToken {
+		h.authRequests.Add(1)
+		token := extractJoinToken(query, headers)
+		decision, ok := room.matchToken(token)
+		if !ok {
+			h.authDenied.Add(1)
+			return nil, Decision{}, denied("invalid_token")
+		}
+		if err := room.canAccept(decision); err != nil {
+			return nil, Decision{}, err
+		}
+		return room, decision, nil
+	}
+
 	if room.isFull() {
 		return nil, Decision{}, ErrRoomFull
 	}
@@ -479,13 +610,14 @@ func (h *Hub) ServeParticipant(w http.ResponseWriter, r *http.Request, room *Roo
 	if room.isClosed() {
 		return ErrRoomClosed
 	}
-	if room.isFull() {
-		return ErrRoomFull
+	if err := room.canAccept(decision); err != nil {
+		return err
 	}
 
 	headers := http.Header{}
 	headers.Set("X-Repeater-Room", room.ID)
 	headers.Set("X-Repeater-Subject", url.QueryEscape(decision.Subject))
+	headers.Set("X-Repeater-Transport", protocol.TransportWebSocket)
 
 	upgrader := websocket.Upgrader{
 		HandshakeTimeout: 10 * time.Second,
@@ -500,15 +632,17 @@ func (h *Hub) ServeParticipant(w http.ResponseWriter, r *http.Request, room *Roo
 	}
 
 	p := newParticipant(h, room, ws, decision, remoteAddr, r.UserAgent())
-	if joinErr := room.addParticipant(p); joinErr != nil {
+	evictedP, evictedR, joinErr := room.addParticipant(p)
+	if joinErr != nil {
 		p.closeWith(4004, joinErr.Code)
 		return nil
 	}
+	h.closeEvicted(room, evictedP, evictedR)
 
 	h.joinsTotal.Add(1)
 	h.events.add("user_joined",
 		fmt.Sprintf("%s 加入了房间「%s」", p.Subject, room.Name), room.ID, p.Subject)
-	h.notifyAgent(room.KeyID, protocol.UserJoined{
+	h.notifyRoomAgent(room, protocol.UserJoined{
 		Type:       protocol.TypeUserJoined,
 		RoomID:     room.ID,
 		RoomName:   room.Name,
@@ -528,13 +662,53 @@ func (h *Hub) ServeParticipant(w http.ResponseWriter, r *http.Request, room *Roo
 	return nil
 }
 
+func (h *Hub) closeEvicted(room *Room, participants []*Participant, peers []*RTCPeer) {
+	for _, p := range participants {
+		p.closeWith(4001, "replaced_by_new_connection")
+		p.finish("replaced")
+		h.events.add("user_left",
+			fmt.Sprintf("%s 离开了房间「%s」", p.Subject, room.Name), room.ID, p.Subject)
+		h.notifyRoomAgent(room, protocol.UserLeft{
+			Type:      protocol.TypeUserLeft,
+			RoomID:    room.ID,
+			RoomName:  room.Name,
+			ConnID:    p.ID,
+			Transport: protocol.TransportWebSocket,
+			Subject:   p.Subject,
+			Reason:    "replaced",
+			LeftAt:    time.Now().UTC(),
+		})
+	}
+	for _, p := range peers {
+		p.closeWith(4001, "replaced_by_new_connection")
+		p.removeOwnedTracks("replaced")
+		for _, pub := range room.publishedSnapshot() {
+			pub.removeSubscriber(p)
+		}
+		p.downlinks.Store(0)
+		p.finish("replaced")
+		h.events.add("user_left",
+			fmt.Sprintf("%s 离开了房间「%s」", p.Subject, room.Name), room.ID, p.Subject)
+		h.notifyRoomAgent(room, protocol.UserLeft{
+			Type:      protocol.TypeUserLeft,
+			RoomID:    room.ID,
+			RoomName:  room.Name,
+			ConnID:    p.ID,
+			Transport: protocol.TransportWebRTC,
+			Subject:   p.Subject,
+			Reason:    "replaced",
+			LeftAt:    time.Now().UTC(),
+		})
+	}
+}
+
 func (h *Hub) removeParticipant(p *Participant, reason string) {
 	if !p.room.removeParticipant(p.ID) {
 		return
 	}
 	h.events.add("user_left",
 		fmt.Sprintf("%s 离开了房间「%s」", p.Subject, p.room.Name), p.room.ID, p.Subject)
-	h.notifyAgent(p.room.KeyID, protocol.UserLeft{
+	h.notifyRoomAgent(p.room, protocol.UserLeft{
 		Type:      protocol.TypeUserLeft,
 		RoomID:    p.room.ID,
 		RoomName:  p.room.Name,
@@ -586,6 +760,13 @@ func (h *Hub) relay(sender *Participant, messageType int, data []byte) {
 	}
 }
 
+func (h *Hub) notifyRoomAgent(room *Room, payload any) {
+	if room == nil || room.AuthMode == AuthModeToken {
+		return
+	}
+	h.notifyAgent(room.KeyID, payload)
+}
+
 func (h *Hub) notifyAgent(keyID string, payload any) {
 	h.mu.RLock()
 	agent := h.agents[keyID]
@@ -611,7 +792,7 @@ func (h *Hub) ServeAgent(ws *websocket.Conn, keyID, keyName, remoteAddr string) 
 	refs := make([]protocol.RoomRef, 0)
 	var peers []*RTCPeer
 	for _, room := range h.rooms {
-		if room.KeyID != keyID {
+		if room.KeyID != keyID || room.AuthMode == AuthModeToken {
 			continue
 		}
 		room.markAgentOnline()
@@ -674,7 +855,7 @@ func (h *Hub) ServeAgent(ws *websocket.Conn, keyID, keyName, remoteAddr string) 
 	if wasCurrent {
 		delete(h.agents, keyID)
 		for _, room := range h.rooms {
-			if room.KeyID == keyID {
+			if room.KeyID == keyID && room.AuthMode != AuthModeToken {
 				room.markAgentOffline()
 			}
 		}

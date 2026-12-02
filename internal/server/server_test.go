@@ -606,3 +606,205 @@ func TestForwardedInputSanitization(t *testing.T) {
 		t.Fatalf("query = %+v", query)
 	}
 }
+
+func TestTokenRoomRelayAndEvictionWithoutAgent(t *testing.T) {
+	env := newTestEnv(t, nil)
+	hostToken := "host-secret-token-0123456789abcdef"
+	webToken := "web-secret-token-0123456789abcdef"
+
+	var created struct {
+		Room struct {
+			hub.RoomInfo
+		} `json:"room"`
+		WSPath string `json:"ws_path"`
+		WSURL  string `json:"ws_url"`
+	}
+	status, raw := env.consumerJSON(http.MethodPost, "/v1/rooms", map[string]any{
+		"name":             "免常驻房间",
+		"max_participants": 2,
+		"auth_mode":        hub.AuthModeToken,
+		"idle_ttl_seconds": 120,
+		"join_tokens": []map[string]any{
+			{"token": hostToken, "subject": "host", "max_connections": 1, "replace_existing": true},
+			{"token": webToken, "subject": "web", "max_connections": 1, "replace_existing": false},
+		},
+	}, &created)
+	if status != http.StatusCreated {
+		t.Fatalf("create token room failed: status=%d body=%s", status, raw)
+	}
+	if created.Room.AuthMode != hub.AuthModeToken || created.Room.IdleTTLSeconds != 120 {
+		t.Fatalf("unexpected room auth_mode=%q idle_ttl=%d", created.Room.AuthMode, created.Room.IdleTTLSeconds)
+	}
+	if strings.Contains(string(raw), hostToken) || strings.Contains(string(raw), webToken) {
+		t.Fatalf("create response leaked join token: %s", raw)
+	}
+
+	// Querying GET /v1/rooms/{id} also never exposes tokens.
+	_, roomBody := env.consumerJSON(http.MethodGet, "/v1/rooms/"+created.Room.ID, nil, nil)
+	if strings.Contains(string(roomBody), hostToken) || strings.Contains(string(roomBody), webToken) {
+		t.Fatalf("get room leaked join token: %s", roomBody)
+	}
+
+	// Wrong or missing token is rejected with 403 even without any agent online.
+	if _, status, _ := dialUser(t, env.ts.URL, created.Room.ID, "wrong-token-value-123456"); status != http.StatusForbidden {
+		t.Fatalf("wrong token status=%d, want 403", status)
+	}
+
+	// First host joins by query token; web joins via Authorization: Bearer header.
+	hostWS1 := mustDialUser(t, env.ts.URL, created.Room.ID, hostToken)
+	bearerHeaders := http.Header{}
+	bearerHeaders.Set("Authorization", "Bearer "+webToken)
+	webWS, resp, err := websocket.DefaultDialer.Dial(
+		fmt.Sprintf("%s/v1/rooms/%s/ws", wsBaseURL(env.ts.URL), created.Room.ID),
+		bearerHeaders,
+	)
+	if err != nil {
+		t.Fatalf("dial web with Bearer token: %v", err)
+	}
+	t.Cleanup(func() { _ = webWS.Close() })
+	if got := resp.Header.Get("X-Repeater-Subject"); got != "web" {
+		t.Fatalf("X-Repeater-Subject=%q, want web", got)
+	}
+
+	// Bidirectional text + binary relay works without /v1/agent.
+	if got := hostWS1.headers.Get("X-Repeater-Transport"); got != protocol.TransportWebSocket {
+		t.Fatalf("X-Repeater-Transport=%q, want ws", got)
+	}
+	if err := hostWS1.ws.WriteMessage(websocket.BinaryMessage, []byte{1, 2, 3, 4}); err != nil {
+		t.Fatalf("host write binary: %v", err)
+	}
+	_ = webWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	mt, payload, err := webWS.ReadMessage()
+	if err != nil || mt != websocket.BinaryMessage || !bytes.Equal(payload, []byte{1, 2, 3, 4}) {
+		t.Fatalf("web read binary = (%d, %x, %v)", mt, payload, err)
+	}
+
+	// web has replace_existing=false -> 2nd connection rejected with 409 token_limit_reached.
+	if _, status, body := dialUser(t, env.ts.URL, created.Room.ID, webToken); status != http.StatusConflict || !strings.Contains(string(body), "token_limit_reached") {
+		t.Fatalf("second web conn status=%d body=%s", status, body)
+	}
+
+	// host has replace_existing=true even at full capacity (2/2) -> new conn replaces hostWS1 with 4001.
+	hostWS2 := mustDialUser(t, env.ts.URL, created.Room.ID, hostToken)
+	_ = hostWS1.ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, closeErr := hostWS1.ws.ReadMessage()
+	if !websocket.IsCloseError(closeErr, 4001) {
+		t.Fatalf("evicted host expected close code 4001, got %v", closeErr)
+	}
+
+	if err := webWS.WriteMessage(websocket.TextMessage, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatalf("web write text: %v", err)
+	}
+	_ = hostWS2.ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	mt, payload, err = hostWS2.ws.ReadMessage()
+	if err != nil || mt != websocket.TextMessage || string(payload) != `{"type":"ping"}` {
+		t.Fatalf("hostWS2 read text = (%d, %q, %v)", mt, payload, err)
+	}
+}
+
+func TestTokenRoomCreateValidation(t *testing.T) {
+	env := newTestEnv(t, nil)
+	cases := []struct {
+		name string
+		body map[string]any
+		code string
+	}{
+		{
+			name: "invalid_mode",
+			body: map[string]any{"auth_mode": "unknown"},
+			code: "invalid_auth_mode",
+		},
+		{
+			name: "agent_with_tokens",
+			body: map[string]any{
+				"join_tokens": []map[string]any{{"token": "0123456789abcdef"}},
+			},
+			code: "unexpected_join_tokens",
+		},
+		{
+			name: "agent_with_idle_ttl",
+			body: map[string]any{
+				"idle_ttl_seconds": 60,
+			},
+			code: "unexpected_idle_ttl",
+		},
+		{
+			name: "token_missing_rules",
+			body: map[string]any{"auth_mode": "token"},
+			code: "missing_join_tokens",
+		},
+		{
+			name: "short_token",
+			body: map[string]any{
+				"auth_mode":   "token",
+				"join_tokens": []map[string]any{{"token": "short"}},
+			},
+			code: "invalid_join_token",
+		},
+		{
+			name: "duplicate_token",
+			body: map[string]any{
+				"auth_mode": "token",
+				"join_tokens": []map[string]any{
+					{"token": "same-secret-token-1234"},
+					{"token": "same-secret-token-1234"},
+				},
+			},
+			code: "duplicate_join_token",
+		},
+		{
+			name: "invalid_idle_ttl",
+			body: map[string]any{
+				"auth_mode":        "token",
+				"idle_ttl_seconds": 3,
+				"join_tokens":      []map[string]any{{"token": "valid-secret-token-1234"}},
+			},
+			code: "invalid_idle_ttl",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, raw := env.consumerJSON(http.MethodPost, "/v1/rooms", tc.body, nil)
+			if status != http.StatusBadRequest || !strings.Contains(string(raw), tc.code) {
+				t.Fatalf("status=%d body=%s, want 400 %s", status, raw, tc.code)
+			}
+		})
+	}
+}
+
+func TestTokenRoomDoesNotNotifyAgentChannel(t *testing.T) {
+	env := newTestEnv(t, nil)
+	agent, _ := newAgentHarness(t, env.ts.URL, env.secret, allowTokens("ok-"))
+	tok := "isolated-token-0123456789abcdef"
+
+	var created struct {
+		Room hub.RoomInfo `json:"room"`
+	}
+	status, raw := env.consumerJSON(http.MethodPost, "/v1/rooms", map[string]any{
+		"name":             "免Agent隔离测试",
+		"max_participants": 2,
+		"auth_mode":        hub.AuthModeToken,
+		"join_tokens": []map[string]any{
+			{"token": tok, "subject": "peer", "max_connections": 2},
+		},
+	}, &created)
+	if status != http.StatusCreated {
+		t.Fatalf("create room: status=%d body=%s", status, raw)
+	}
+
+	user := mustDialUser(t, env.ts.URL, created.Room.ID, tok)
+	_ = user.ws.Close()
+	_, _ = env.consumerJSON(http.MethodDelete, "/v1/rooms/"+created.Room.ID, nil, nil)
+
+	// Reconnect agent and verify token room is excluded from hello.rooms too.
+	agent2, hello2 := newAgentHarness(t, env.ts.URL, env.secret, allowTokens("ok-"))
+	_ = agent2
+	if len(hello2.Rooms) != 0 {
+		t.Fatalf("expected token rooms excluded from hello snapshot, got %+v", hello2.Rooms)
+	}
+	select {
+	case ev := <-agent.events:
+		t.Fatalf("unexpected agent event for token room: %+v", ev)
+	case <-time.After(150 * time.Millisecond):
+	}
+}

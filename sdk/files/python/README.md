@@ -99,7 +99,7 @@ python consumer.py --name "demo room"
 | --- | --- |
 | `Client(api_key="", base_url="")` | API Key 为显式参数 > `XR_API_KEY`（均缺失时报错）；服务地址为显式参数 > `XR_SERVER` > SDK 根目录 `config.json` |
 | `await client.sdk_version()` | 查询 SDK 元数据 |
-| `await client.create_room(name="", max_participants=0, metadata=None)` | 创建房间；`metadata` 为任意 JSON，中继原样保存 |
+| `await client.create_room(name="", max_participants=0, metadata=None, auth_mode="", join_tokens=None, idle_ttl_seconds=0)` | 创建房间；支持 `"agent"`（默认）或 `"token"` 免常驻通道模式 |
 | `await client.list_rooms()` | 列出房间 |
 | `await client.get_room(room_id)` | 查询单个房间 |
 | `await client.close_room(room_id)` | 关闭房间；404 视为成功 |
@@ -115,6 +115,7 @@ python consumer.py --name "demo room"
 | `agent.connected` | 当前是否在线 |
 | `agent.hello` | 最近一次 `hello` 快照 |
 | `await agent.subscribe(room_id, conn_id, track_ids=None, all=False)` | 替换订阅并等待确认；等待期间断开时抛出 `DisconnectedError` |
+| `await agent.disconnect(room_id, conn_id, code=0, reason="")` | 主动断开指定连接并等待确认 |
 
 `handler` 可以是对象，也可以是字段名到函数的字典。同步函数和异步函数都支持。
 

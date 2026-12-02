@@ -957,3 +957,65 @@ func TestWebRTCUDPMuxAndTCPMux(t *testing.T) {
 	remote := subscriber.waitTrack(15 * time.Second)
 	subscriber.expectPayload(remote, payload, 15*time.Second)
 }
+
+func TestTokenRoomWebRTCWithoutAgent(t *testing.T) {
+	env := newTestEnv(t, func(cfg *config.Config) {
+		cfg.WebRTCEnabled = true
+		cfg.WebRTCMaxTracksPerPeer = 4
+	})
+	pubToken := "rtc-pub-token-0123456789abcdef"
+	subToken := "rtc-sub-token-0123456789abcdef"
+	var created struct {
+		Room hub.RoomInfo `json:"room"`
+	}
+	status, raw := env.consumerJSON(http.MethodPost, "/v1/rooms", map[string]any{
+		"name":             "Token WebRTC",
+		"max_participants": 2,
+		"auth_mode":        hub.AuthModeToken,
+		"join_tokens": []map[string]any{
+			{"token": pubToken, "subject": "pub", "max_connections": 1, "replace_existing": true},
+			{"token": subToken, "subject": "sub", "max_connections": 1, "replace_existing": false},
+		},
+	}, &created)
+	if status != http.StatusCreated {
+		t.Fatalf("create token webrtc room: status=%d body=%s", status, raw)
+	}
+
+	if _, status, _ := dialRTC(t, env.ts.URL, created.Room.ID, "wrong-token-12345678"); status != http.StatusForbidden {
+		t.Fatalf("expected 403 for invalid rtc token, got %d", status)
+	}
+
+	pub1 := mustDialRTC(t, env.ts.URL, created.Room.ID, pubToken)
+	track := opusTrack(t)
+	if _, err := pub1.pc.AddTrack(track); err != nil {
+		t.Fatalf("add track: %v", err)
+	}
+	pub1.sendOffer()
+	pub1.waitAnswer(15 * time.Second)
+	pub1.waitConnected(20 * time.Second)
+
+	sub := mustDialRTC(t, env.ts.URL, created.Room.ID, subToken)
+	if _, err := sub.pc.AddTransceiverFromKind(
+		webrtc.RTPCodecTypeAudio,
+		webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly},
+	); err != nil {
+		t.Fatalf("add recvonly transceiver: %v", err)
+	}
+	sub.sendOffer()
+	sub.waitAnswer(15 * time.Second)
+
+	// pub1 replaced by pub2 even when room is at 2/2 capacity.
+	pub2 := mustDialRTC(t, env.ts.URL, created.Room.ID, pubToken)
+	track2 := opusTrack(t)
+	if _, err := pub2.pc.AddTrack(track2); err != nil {
+		t.Fatalf("add track2: %v", err)
+	}
+	pub2.sendOffer()
+	pub2.waitAnswer(15 * time.Second)
+	pub1.waitCloseCode(4001, 5*time.Second)
+
+	// sub does not allow replacement -> 409 token_limit_reached.
+	if _, status, body := dialRTC(t, env.ts.URL, created.Room.ID, subToken); status != http.StatusConflict || !bytes.Contains(body, []byte("token_limit_reached")) {
+		t.Fatalf("expected 409 token_limit_reached, got %d body=%s", status, body)
+	}
+}

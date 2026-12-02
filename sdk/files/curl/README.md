@@ -52,6 +52,26 @@ curl -sS -X POST "$XR_SERVER/v1/rooms" \
 ws://127.0.0.1:8080/v1/rooms/r_xxxxxxxxx/ws?token=短期令牌&name=Alice
 ```
 
+### 创建免常驻 Token 房间（无需 `/v1/agent`）
+
+适合 Serverless / 无状态后端：创建房间时直接声明 `join_tokens`（单令牌至少 16 字符），客户端通过 `?token=...` 或 `Authorization: Bearer <令牌>` 加入 WS 或 WebRTC 通道，无连接空闲超过 `idle_ttl_seconds`（默认 300，范围 10–86400）后自动回收：
+
+```sh
+curl -sS -X POST "$XR_SERVER/v1/rooms" \
+  -H "Authorization: Bearer $XR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "serverless room",
+    "max_participants": 2,
+    "auth_mode": "token",
+    "idle_ttl_seconds": 300,
+    "join_tokens": [
+      {"token": "host-token-at-least-16-chars", "subject": "host", "max_connections": 1, "replace_existing": true},
+      {"token": "peer-token-at-least-16-chars", "subject": "peer", "max_connections": 1, "replace_existing": true}
+    ]
+  }'
+```
+
 ## 查询与列出房间
 
 ```sh
@@ -100,10 +120,12 @@ websocat -H="Authorization: Bearer $XR_API_KEY" "$AGENT_URL"
 | --- | --- | --- |
 | `400` | `invalid_max_participants` | `max_participants` 不在允许范围内 |
 | `400` | `invalid_request` | 请求体为空、格式错误、包含未知字段或过大 |
+| `400` | `invalid_auth_mode` / `missing_join_tokens` / `invalid_join_token` / `duplicate_join_token` / `invalid_idle_ttl` | Token 鉴权房间参数无效 |
 | `401` | `missing_api_key` / `invalid_api_key` | 缺少、无效或已删除的 API Key；并发撤销瞬间可能返回 `api_key_revoked` |
 | `403` | `auth_denied` | 用户鉴权被拒绝（用户侧） |
 | `404` | `room_not_found` | 房间不存在、已关闭或不属于当前密钥 |
 | `409` | `room_full` | 房间人数已满 |
+| `409` | `token_limit_reached` | Token 房间单令牌连接数达上限且未启用 `replace_existing` |
 | `410` | `room_closed` | 房间已关闭 |
 | `429` | `too_many_rooms` | 该密钥创建的房间数量已达上限 |
 | `499` | `client_canceled` | 用户等待鉴权期间断开 |

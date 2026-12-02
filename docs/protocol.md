@@ -48,6 +48,14 @@ Content-Type: application/json
 | `name` | 否 | 房间名，最长 80 字符，默认「未命名房间」 |
 | `metadata` | 否 | 不透明 JSON，中继原样保存并回传；不会据此改变转发或鉴权行为。受请求体大小限制 |
 | `max_participants` | 否 | 人数上限，默认取 `XR_DEFAULT_MAX_PARTICIPANTS`，范围 2–`XR_MAX_PARTICIPANTS` |
+| `auth_mode` | 否 | 鉴权模式：`agent`（默认，依赖 `/v1/agent` 动态鉴权）或 `token`（免常驻使用方连接，按 `join_tokens` 本地恒定时间校验） |
+| `join_tokens` | `token` 模式必填 | 接入令牌规则数组（1–64 项）：`{ "token": ">=16字符", "subject": "显示名", "max_connections": 1, "replace_existing": true }`。中继仅保存 SHA-256 哈希，不落日志也不在查询接口回传 |
+| `idle_ttl_seconds` | 否 | 仅 `auth_mode="token"` 生效：房间在无任何在线用户后的空闲回收秒数，默认 `300`，范围 `10`–`86400` |
+
+当 `auth_mode="token"` 时：
+- 客户端加入 `/v1/rooms/{id}/ws` 或 `/v1/rooms/{id}/webrtc` 时，通过 `?token=<令牌>` 或 `Authorization: Bearer <令牌>` 提交令牌；
+- 校验失败返回 `403 auth_denied`；
+- 当某令牌同时连接数达到 `max_connections`（大于 0 时）：若 `replace_existing=false`，新连接被拒绝返回 `409 token_limit_reached`；若 `replace_existing=true`，服务端先以关闭码 `4001`（`replaced_by_new_connection`）断开该令牌最早的旧连接，再放行新连接。
 
 请求体不接受未定义字段。`metadata` 会出现在房间查询、`hello` 房间快照与 `auth_request` 中，便于使用方携带自己的上下文；中继不解析其结构。成功返回 `201`：
 
@@ -470,12 +478,19 @@ Upgrade: websocket
 
 1. 房间不存在 → `404 room_not_found`
 2. 房间已关闭 → `410 room_closed`
-3. 房间已满 → `409 room_full`
-4. 使用方通道不在线 → `503 agent_offline`
-5. 使用方待处理鉴权请求过多 → `503 agent_busy`
-6. 等待使用方回复超时 → `504 auth_timeout`
-7. 使用方拒绝 → `403 auth_denied`（可带具体原因）
-8. 鉴权通过但升级瞬间房间满/关闭 → `409` / `410`
+3. **`auth_mode="token"` 时**：
+   - 提取 `?token=` 或 `Authorization: Bearer <令牌>`，常量时间匹配失败 → `403 auth_denied`
+   - 令牌连接数达到 `max_connections` 且 `replace_existing=false` → `409 token_limit_reached`
+   - 若人数达到上限（无法通过同令牌 `replace_existing=true` 腾出名额）→ `409 room_full`
+4. **`auth_mode="agent"` 时**：
+   - 房间已满 → `409 room_full`
+   - 使用方通道不在线 → `503 agent_offline`
+   - 使用方待处理鉴权请求过多 → `503 agent_busy`
+   - 等待使用方回复超时 → `504 auth_timeout`
+   - 使用方拒绝 → `403 auth_denied`（可带具体原因）
+5. 鉴权通过但升级瞬间房间满/关闭/达到令牌上限 → `409` / `410`
+
+创建 `token` 房间时的常见参数错误（`400`）：`invalid_auth_mode`、`missing_join_tokens`、`too_many_join_tokens`、`invalid_join_token`、`duplicate_join_token`、`invalid_idle_ttl`、`unexpected_join_tokens`、`unexpected_idle_ttl`。
 
 错误响应：
 
@@ -508,6 +523,7 @@ X-Repeater-Transport: ws
 | `1001` | 服务正在关闭 |
 | `1008` | 发送队列积压，接收端过慢 |
 | `4000` | 房间被关闭；reason 见 `room_closed` |
+| `4001` | 同令牌新连接替换旧连接（`replace_existing=true`），或使用方发送 `disconnect` 命令主动断开 |
 | `4004` | 升级后加入失败（房间关闭/已满） |
 
 WebRTC 信令连接使用同一套关闭码；此外，服务端在信令写队列溢出时以 `1008` 关闭，在信令 offer 超时或 SDP/ICE 失败时关闭 PeerConnection 并断开信令连接。

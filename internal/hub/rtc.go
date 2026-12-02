@@ -113,6 +113,10 @@ type RTCPeer struct {
 	UserAgent  string
 	JoinedAt   time.Time
 
+	tokenID         string
+	maxConnections  int
+	replaceExisting bool
+
 	hub  *Hub
 	room *Room
 
@@ -130,6 +134,7 @@ type RTCPeer struct {
 
 	downlinks atomic.Int32
 	published atomic.Int32
+	connected atomic.Bool
 	resync    atomic.Bool
 	snap      atomic.Pointer[protocol.SubscriptionState]
 
@@ -250,18 +255,21 @@ func newRTCPeer(h *Hub, room *Room, ws *websocket.Conn, decision Decision, remot
 		return nil, err
 	}
 	p := &RTCPeer{
-		ID:         newID("p_", 6),
-		Subject:    decision.Subject,
-		RemoteAddr: remoteAddr,
-		UserAgent:  userAgent,
-		JoinedAt:   time.Now().UTC(),
-		hub:        h,
-		room:       room,
-		ws:         ws,
-		pc:         pc,
-		out:        make(chan []byte, peerQueueSize),
-		cmds:       make(chan peerCommand, peerCommandQueue),
-		done:       make(chan struct{}),
+		ID:              newID("p_", 6),
+		Subject:         decision.Subject,
+		RemoteAddr:      remoteAddr,
+		UserAgent:       userAgent,
+		JoinedAt:        time.Now().UTC(),
+		tokenID:         decision.TokenID,
+		maxConnections:  decision.MaxConnections,
+		replaceExisting: decision.ReplaceExisting,
+		hub:             h,
+		room:            room,
+		ws:              ws,
+		pc:              pc,
+		out:             make(chan []byte, peerQueueSize),
+		cmds:            make(chan peerCommand, peerCommandQueue),
+		done:            make(chan struct{}),
 	}
 	p.state = peerState{
 		all:       true,
@@ -316,8 +324,8 @@ func (h *Hub) ServeRTCPeer(w http.ResponseWriter, r *http.Request, room *Room, d
 	if room.isClosed() {
 		return ErrRoomClosed
 	}
-	if room.isFull() {
-		return ErrRoomFull
+	if err := room.canAccept(decision); err != nil {
+		return err
 	}
 
 	headers := http.Header{}
@@ -343,15 +351,17 @@ func (h *Hub) ServeRTCPeer(w http.ResponseWriter, r *http.Request, room *Room, d
 		_ = ws.Close()
 		return nil
 	}
-	if joinErr := room.addPeer(p); joinErr != nil {
+	evictedP, evictedR, joinErr := room.addPeer(p)
+	if joinErr != nil {
 		p.closeWith(4004, joinErr.Code)
 		return nil
 	}
+	h.closeEvicted(room, evictedP, evictedR)
 
 	h.joinsTotal.Add(1)
 	h.events.add("user_joined",
 		fmt.Sprintf("%s 以 WebRTC 加入了房间「%s」", p.Subject, room.Name), room.ID, p.Subject)
-	h.notifyAgent(room.KeyID, protocol.UserJoined{
+	h.notifyRoomAgent(room, protocol.UserJoined{
 		Type:       protocol.TypeUserJoined,
 		RoomID:     room.ID,
 		RoomName:   room.Name,
@@ -382,7 +392,7 @@ func (h *Hub) removePeer(p *RTCPeer, reason string) {
 	p.downlinks.Store(0)
 	h.events.add("user_left",
 		fmt.Sprintf("%s 离开了房间「%s」", p.Subject, p.room.Name), p.room.ID, p.Subject)
-	h.notifyAgent(p.room.KeyID, protocol.UserLeft{
+	h.notifyRoomAgent(p.room, protocol.UserLeft{
 		Type:      protocol.TypeUserLeft,
 		RoomID:    p.room.ID,
 		RoomName:  p.room.Name,
@@ -685,6 +695,7 @@ func (p *RTCPeer) finishReason() string {
 func (p *RTCPeer) closeWith(code int, reason string) {
 	p.closeOnce.Do(func() {
 		p.closed.Store(true)
+		p.connected.Store(false)
 		close(p.done)
 		_ = p.pc.Close()
 		_ = p.ws.WriteControl(
@@ -792,20 +803,33 @@ func (p *RTCPeer) onConnectionState(state webrtc.PeerConnectionState) {
 	}
 	switch state {
 	case webrtc.PeerConnectionStateConnected:
+		p.connected.Store(true)
 		p.state.connectedOnce = true
 		p.state.disconnectedAt = time.Time{}
 		p.state.restartAt = time.Time{}
 		p.state.iceRestarts = 0
 		p.state.restarting = false
 		p.state.retryAt = time.Time{}
+		now := time.Now()
+		for _, dl := range p.state.outbound {
+			if dl.video && dl.negotiated.Load() {
+				dl.markKeyframeNeeded()
+			}
+		}
+		p.kickPendingKeyframes(now)
+		p.tickKeyframes(now)
 	case webrtc.PeerConnectionStateDisconnected:
+		p.connected.Store(false)
 		if p.state.disconnectedAt.IsZero() {
 			p.state.disconnectedAt = time.Now()
 		}
 	case webrtc.PeerConnectionStateFailed:
+		p.connected.Store(false)
 		if p.state.disconnectedAt.IsZero() {
 			p.state.disconnectedAt = time.Now()
 		}
+	case webrtc.PeerConnectionStateClosed:
+		p.connected.Store(false)
 	}
 }
 
@@ -975,7 +999,7 @@ func (p *RTCPeer) onPublish(remote *webrtc.TrackRemote, receiver *webrtc.RTPRece
 	}
 	st.pubKeys++
 	p.published.Add(1)
-	p.hub.notifyAgent(p.room.KeyID, protocol.TrackPublished{
+	p.hub.notifyRoomAgent(p.room, protocol.TrackPublished{
 		Type:        protocol.TypeTrackPublished,
 		RoomID:      p.room.ID,
 		RoomName:    p.room.Name,
@@ -1216,6 +1240,10 @@ func (p *RTCPeer) tryNegotiate(now time.Time) {
 }
 
 func (p *RTCPeer) negotiationFailed(stage string, err error) {
+	if p.isClosed() || errors.Is(err, webrtc.ErrConnectionClosed) || p.pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
+		p.finish("connection_closed")
+		return
+	}
 	p.hub.negotiationFailures.Add(1)
 	p.hub.log.Warn("WebRTC 协商失败",
 		"stage", stage, "error", err, "room_id", p.room.ID, "peer_id", p.ID)
@@ -1631,7 +1659,7 @@ func (h *Hub) removePublishedTrack(t *publishedTrack, reason string) {
 	t.owner.published.Add(-1)
 	t.owner.postReliable(peerCommand{kind: cmdTrackReleased, key: t.key})
 	if !t.room.isClosed() {
-		h.notifyAgent(t.room.KeyID, protocol.TrackUnpublished{
+		h.notifyRoomAgent(t.room, protocol.TrackUnpublished{
 			Type:          protocol.TypeTrackUnpublished,
 			RoomID:        t.room.ID,
 			RoomName:      t.room.Name,
@@ -1771,7 +1799,7 @@ func (t *publishedTrack) readLoop() {
 		}
 		for _, dl := range subs {
 			dl.enqueue(raw)
-			if keyframe && dl.negotiated.Load() {
+			if keyframe && dl.negotiated.Load() && dl.peer.connected.Load() {
 				dl.clearKeyframeWait()
 			}
 		}

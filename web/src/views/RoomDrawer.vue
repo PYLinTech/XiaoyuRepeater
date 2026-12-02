@@ -103,9 +103,9 @@ function avatarText(subject: string) {
             <template v-else-if="room">
               <section class="room-hero">
                 <div class="hero-status">
-                  <span class="status" :class="room.agent_online ? 'ok' : 'warn'">
+                  <span class="status" :class="room.auth_mode === 'token' || room.agent_online ? 'ok' : 'warn'">
                     <span class="status-dot" />
-                    {{ room.agent_online ? '运行中' : '使用方离线' }}
+                    {{ room.auth_mode === 'token' ? '令牌鉴权' : room.agent_online ? '运行中' : '使用方离线' }}
                   </span>
                   <span class="hero-capacity">{{ room.participant_count }} / {{ room.max_participants }} 人</span>
                 </div>
@@ -119,6 +119,12 @@ function avatarText(subject: string) {
               <section class="drawer-section">
                 <h4 class="section-title">房间信息</h4>
                 <dl class="info-grid">
+                  <div class="info-row">
+                    <dt>鉴权模式</dt>
+                    <dd>
+                      {{ room.auth_mode === 'token' ? `静态令牌（空闲 ${room.idle_ttl_seconds ?? 300}s 回收）` : '使用方动态鉴权' }}
+                    </dd>
+                  </div>
                   <div class="info-row">
                     <dt>所属使用方</dt>
                     <dd :title="room.key_name">{{ room.key_name }}</dd>

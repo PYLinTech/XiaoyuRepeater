@@ -10,14 +10,30 @@ const (
 	Version = "1"
 	// ProtocolVersion is the relay control protocol understood by this SDK.
 	ProtocolVersion = 1
+
+	// AuthModeAgent requires an online /v1/agent connection for per-join callbacks.
+	AuthModeAgent = "agent"
+	// AuthModeToken verifies static join tokens without requiring /v1/agent online.
+	AuthModeToken = "token"
 )
+
+// JoinTokenOption configures one static join token for auth_mode="token" rooms.
+type JoinTokenOption struct {
+	Token           string `json:"token"`
+	Subject         string `json:"subject,omitempty"`
+	MaxConnections  int    `json:"max_connections,omitempty"`
+	ReplaceExisting bool   `json:"replace_existing,omitempty"`
+}
 
 // RoomOptions controls room creation. Zero values are omitted so the relay
 // applies its configured defaults.
 type RoomOptions struct {
-	Name            string          `json:"name,omitempty"`
-	Metadata        json.RawMessage `json:"metadata,omitempty"`
-	MaxParticipants int             `json:"max_participants,omitempty"`
+	Name            string            `json:"name,omitempty"`
+	Metadata        json.RawMessage   `json:"metadata,omitempty"`
+	MaxParticipants int               `json:"max_participants,omitempty"`
+	AuthMode        string            `json:"auth_mode,omitempty"`
+	JoinTokens      []JoinTokenOption `json:"join_tokens,omitempty"`
+	IdleTTLSeconds  int               `json:"idle_ttl_seconds,omitempty"`
 }
 
 // VersionInfo describes the SDK package served by a relay instance.
@@ -47,6 +63,8 @@ type Room struct {
 	Metadata         json.RawMessage `json:"metadata,omitempty"`
 	KeyID            string          `json:"key_id"`
 	KeyName          string          `json:"key_name"`
+	AuthMode         string          `json:"auth_mode"`
+	IdleTTLSeconds   int             `json:"idle_ttl_seconds,omitempty"`
 	CreatedAt        time.Time       `json:"created_at"`
 	MaxParticipants  int             `json:"max_participants"`
 	ParticipantCount int             `json:"participant_count"`
@@ -100,6 +118,7 @@ type Track struct {
 	StreamID    string `json:"stream_id"`
 	Codec       string `json:"codec"`
 	RID         string `json:"rid,omitempty"`
+	MID         string `json:"mid,omitempty"`
 	PublisherID string `json:"publisher_id"`
 	Subject     string `json:"subject,omitempty"`
 }
@@ -272,4 +291,23 @@ type AgentError struct {
 	RoomID    string `json:"room_id,omitempty"`
 	ConnID    string `json:"conn_id,omitempty"`
 	Error     string `json:"error"`
+}
+
+// DisconnectCommand asks the relay to close one specific room connection immediately.
+type DisconnectCommand struct {
+	Type      string `json:"type"`
+	RequestID string `json:"request_id"`
+	RoomID    string `json:"room_id"`
+	ConnID    string `json:"conn_id"`
+	Code      int    `json:"code,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// DisconnectedResult confirms a disconnect command processed by the relay.
+type DisconnectedResult struct {
+	Type      string `json:"type"`
+	RequestID string `json:"request_id"`
+	RoomID    string `json:"room_id"`
+	ConnID    string `json:"conn_id"`
+	Closed    bool   `json:"closed"`
 }

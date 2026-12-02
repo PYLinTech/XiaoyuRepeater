@@ -65,6 +65,7 @@ func eventRoomClosed(name, reason string) string {
 		"server_shutdown":    "服务关闭",
 		"room_replaced":      "房间被替换",
 		"room_expired":       "使用方长时间离线，房间已过期回收",
+		"room_idle_expired":  "房间长时间无人连接，已空闲回收",
 	}[reason]
 	if label == "" {
 		label = reason

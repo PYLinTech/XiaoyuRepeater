@@ -30,6 +30,8 @@ export interface RoomInfo {
   name: string
   key_id: string
   key_name: string
+  auth_mode?: 'agent' | 'token'
+  idle_ttl_seconds?: number
   created_at: string
   max_participants: number
   participant_count: number

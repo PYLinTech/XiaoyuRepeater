@@ -183,6 +183,9 @@ class Client:
         name: str = "",
         max_participants: int = 0,
         metadata: Any = None,
+        auth_mode: str = "",
+        join_tokens: list[dict[str, Any]] | None = None,
+        idle_ttl_seconds: int = 0,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {}
         if name:
@@ -191,6 +194,20 @@ class Client:
             body["max_participants"] = int(max_participants)
         if metadata is not None:
             body["metadata"] = metadata
+        if auth_mode:
+            body["auth_mode"] = auth_mode
+        if join_tokens:
+            body["join_tokens"] = [
+                {
+                    "token": str(item["token"]),
+                    **({"subject": str(item["subject"])} if item.get("subject") else {}),
+                    **({"max_connections": int(item["max_connections"])} if item.get("max_connections") else {}),
+                    **({"replace_existing": True} if item.get("replace_existing") else {}),
+                }
+                for item in join_tokens
+            ]
+        if idle_ttl_seconds:
+            body["idle_ttl_seconds"] = int(idle_ttl_seconds)
         return await asyncio.to_thread(
             _request_sync, "POST", self.base_url, "/v1/rooms", self.api_key, body
         )
@@ -369,6 +386,37 @@ class Agent:
                 return update
             retry = False
 
+    async def disconnect(
+        self,
+        room_id: str,
+        conn_id: str,
+        code: int = 0,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Close one room connection immediately on the relay."""
+        if not room_id or not conn_id:
+            raise ValueError("room_id 与 conn_id 不能为空")
+        if not self.connected:
+            raise DisconnectedError("使用方通道未连接")
+        request_id = f"dc_{secrets.token_hex(8)}"
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        payload: dict[str, Any] = {
+            "type": "disconnect",
+            "request_id": request_id,
+            "room_id": room_id,
+            "conn_id": conn_id,
+        }
+        if code > 0:
+            payload["code"] = int(code)
+        if reason:
+            payload["reason"] = str(reason)
+        try:
+            await self._send(payload)
+            return await future
+        finally:
+            self._pending.pop(request_id, None)
+
     async def _run_once(self) -> bool:
         try:
             ws = await websockets.connect(
@@ -449,6 +497,9 @@ class Agent:
         elif kind == "subscriptions_updated":
             self._resolve_pending(message)
             self._spawn(self._dispatch("on_subscriptions_updated", message))
+        elif kind == "disconnected":
+            self._resolve_pending(message)
+            self._spawn(self._dispatch("on_disconnected", message))
         elif kind == "error":
             self._reject_one(message)
             self._spawn(self._dispatch("on_error", message))

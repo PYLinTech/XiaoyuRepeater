@@ -84,7 +84,7 @@ node consumer.mjs -name "demo room"
 | --- | --- |
 | `new Client(apiKey?, baseUrl?)` | API Key 为显式参数 > `XR_API_KEY`（均缺失时报错）；服务地址为显式参数 > `XR_SERVER` > SDK 根目录 `config.json` |
 | `client.sdkVersion()` | 查询 SDK 元数据 |
-| `client.createRoom({ name?, metadata?, maxParticipants? })` | 创建房间；`metadata` 为任意 JSON，中继原样保存 |
+| `client.createRoom({ name?, metadata?, maxParticipants?, authMode?, joinTokens?, idleTtlSeconds? })` | 创建房间；支持 `"agent"`（默认）或 `"token"` 免常驻通道模式，`metadata` 原样保存 |
 | `client.listRooms()` | 列出房间 |
 | `client.getRoom(roomId)` | 查询单个房间 |
 | `client.closeRoom(roomId)` | 关闭房间；404 视为成功 |
@@ -100,6 +100,7 @@ node consumer.mjs -name "demo room"
 | `agent.connected` | 当前是否在线 |
 | `agent.hello` | 最近一次 `hello` 快照 |
 | `agent.subscribe(roomId, connId, { trackIds?, all? })` | 替换订阅并等待确认；等待期间断开时以 `DisconnectedError` reject |
+| `agent.disconnect(roomId, connId, { code?, reason? })` | 主动断开指定连接并等待确认 |
 
 处理器字段：
 
@@ -111,6 +112,7 @@ node consumer.mjs -name "demo room"
 | `onRoomClosed` | 房间关闭 |
 | `onTrackPublished` / `onTrackUnpublished` | 轨道发布 / 结束 |
 | `onSubscriptionsUpdated` | 订阅确认 |
+| `onDisconnected` | 主动断开确认 |
 | `onError` | 通道命令错误 |
 | `onDisconnect(error, retryInMs)` | 断开通知；`retryInMs === 0` 表示终止 |
 

@@ -18,6 +18,7 @@ var (
 	ErrRoomNotFound      = hError(404, "room_not_found", "房间不存在")
 	ErrRoomClosed        = hError(410, "room_closed", "房间已关闭")
 	ErrRoomFull          = hError(409, "room_full", "房间人数已满")
+	ErrTokenLimitReached = hError(409, "token_limit_reached", "该令牌的连接数已达上限")
 	ErrAgentOffline      = hError(503, "agent_offline", "使用方程序未连接")
 	ErrAuthTimeout       = hError(504, "auth_timeout", "使用方鉴权超时")
 	ErrAuthDenied        = hError(403, "auth_denied", "鉴权未通过")

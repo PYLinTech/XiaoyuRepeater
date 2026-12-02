@@ -131,6 +131,21 @@ go run ./cmd/consumer -name "demo room"
 
 `RoomOptions` 的零值会被省略，由中继应用自身默认配置。`Metadata` 是 `json.RawMessage`，中继原样保存；它也会出现在 `Room`、`RoomSnapshot` 与 `AuthRequest` 中。
 
+若无需保持 `/v1/agent` 长连接（例如 Serverless 后端），可使用 `AuthMode: xiaoyurepeater.AuthModeToken`：
+
+```go
+created, err := client.CreateRoom(ctx, xiaoyurepeater.RoomOptions{
+	Name:            "serverless-room",
+	MaxParticipants: 2,
+	AuthMode:        xiaoyurepeater.AuthModeToken,
+	IdleTTLSeconds:  300,
+	JoinTokens: []xiaoyurepeater.JoinTokenOption{
+		{Token: hostToken, Subject: "host", MaxConnections: 1, ReplaceExisting: true},
+		{Token: peerToken, Subject: "peer", MaxConnections: 1, ReplaceExisting: true},
+	},
+})
+```
+
 ### Agent
 
 | 方法 | 说明 |
@@ -141,6 +156,7 @@ go run ./cmd/consumer -name "demo room"
 | `Agent.Connected() bool` | 当前是否在线 |
 | `Agent.Hello() (Hello, bool)` | 最近一次全量快照 |
 | `Agent.SetSubscriptions(ctx, roomID, connID, trackIDs, all)` | 替换一个 WebRTC 参与者的订阅并等待确认 |
+| `Agent.Disconnect(ctx, roomID, connID, code, reason)` | 主动断开指定连接并等待 `disconnected` 确认 |
 
 回调字段：
 
@@ -152,6 +168,7 @@ go run ./cmd/consumer -name "demo room"
 | `OnRoomClosed` | 房间关闭 |
 | `OnTrackPublished` / `OnTrackUnpublished` | 轨道发布 / 结束 |
 | `OnSubscriptionsUpdated` | 订阅确认 |
+| `OnDisconnected` | 主动断开结果事件 |
 | `OnError` | 通道命令错误 |
 | `OnDisconnect` | 通道断开；`retryIn == 0` 表示终止 |
 

@@ -222,9 +222,9 @@ function agentInitials(name: string) {
                 </div>
               </td>
               <td>
-                <span class="status" :class="room.agent_online ? 'ok' : 'warn'">
+                <span class="status" :class="room.auth_mode === 'token' || room.agent_online ? 'ok' : 'warn'">
                   <span class="status-dot" />
-                  {{ room.agent_online ? '运行中' : '使用方离线' }}
+                  {{ room.auth_mode === 'token' ? '令牌鉴权' : room.agent_online ? '运行中' : '使用方离线' }}
                 </span>
               </td>
               <td class="action-col">

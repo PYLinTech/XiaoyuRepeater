@@ -40,7 +40,16 @@ watch(
   },
 )
 
-const onlineCount = computed(() => rooms.value.filter((room) => room.agent_online).length)
+function isRoomActive(room: RoomInfo) {
+  return room.auth_mode === 'token' || room.agent_online
+}
+
+function roomStatusLabel(room: RoomInfo) {
+  if (room.auth_mode === 'token') return '令牌鉴权'
+  return room.agent_online ? '运行中' : '使用方离线'
+}
+
+const onlineCount = computed(() => rooms.value.filter((room) => isRoomActive(room)).length)
 const offlineCount = computed(() => rooms.value.length - onlineCount.value)
 
 const filterOptions = computed(() => [
@@ -52,8 +61,9 @@ const filterOptions = computed(() => [
 const filteredRooms = computed(() => {
   const needle = search.value.trim().toLowerCase()
   return rooms.value.filter((room) => {
-    if (filter.value === 'online' && !room.agent_online) return false
-    if (filter.value === 'offline' && room.agent_online) return false
+    const active = isRoomActive(room)
+    if (filter.value === 'online' && !active) return false
+    if (filter.value === 'offline' && active) return false
     if (!needle) return true
     return (
       room.name.toLowerCase().includes(needle) ||
@@ -165,9 +175,9 @@ function closeDrawer() {
               </td>
               <td class="cell-muted nowrap">{{ formatTime(room.created_at) }}</td>
               <td>
-                <span class="status" :class="room.agent_online ? 'ok' : 'warn'">
+                <span class="status" :class="isRoomActive(room) ? 'ok' : 'warn'">
                   <span class="status-dot" />
-                  {{ room.agent_online ? '运行中' : '使用方离线' }}
+                  {{ roomStatusLabel(room) }}
                 </span>
               </td>
               <td class="action-col">
