@@ -112,7 +112,7 @@ python consumer.py --name "demo room"
 | --- | --- |
 | `await agent.run()` | 连接并自动重连；调用 `close()` 后返回，终止错误抛出 |
 | `await agent.close()` | 停止重连并关闭通道 |
-| `agent.connected` | 当前是否在线 |
+| `agent.connected` | 当前是否在线（基于 `websockets 14/15` `ClientConnection.state.name == "OPEN"` 判断，注意新版本 `ClientConnection` 已移除 `.open` 属性） |
 | `agent.hello` | 最近一次 `hello` 快照 |
 | `await agent.subscribe(room_id, conn_id, track_ids=None, all=False)` | 替换订阅并等待确认；等待期间断开时抛出 `DisconnectedError` |
 | `await agent.disconnect(room_id, conn_id, code=0, reason="")` | 主动断开指定连接并等待确认 |
@@ -121,12 +121,13 @@ python consumer.py --name "demo room"
 
 | 字段 | 说明 |
 | --- | --- |
-| `authorize(request, agent)` | 返回 `{ "allow": bool, "subject"?: str, "reason"?: str }` 或布尔值 |
+| `authorize(request, agent)` | 返回 `{ "allow": bool, "subject"?: str, "reason"?: str }` 或布尔值；在默认 `agent` 模式下，用户 WS 的 101 握手会阻塞等待此处应答，请确保 `agent.run()` 正在后台并发运行 |
 | `on_hello(hello, agent)` | 连接或重连后的全量快照 |
 | `on_user_joined` / `on_user_left` | 用户加入 / 离开 |
 | `on_room_closed` | 房间关闭 |
 | `on_track_published` / `on_track_unpublished` | 轨道发布 / 结束 |
 | `on_subscriptions_updated` | 订阅确认 |
+| `on_disconnected` | 主动断开命令确认 |
 | `on_error` | 通道命令错误 |
 | `on_disconnect(error, retry_in)` | 断开通知；`retry_in == 0` 表示终止 |
 

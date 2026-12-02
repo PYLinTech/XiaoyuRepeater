@@ -256,8 +256,9 @@ class Agent:
 
     Supported handler callbacks: on_hello, authorize, on_user_joined,
     on_user_left, on_room_closed, on_track_published, on_track_unpublished,
-    on_subscriptions_updated, on_error and on_disconnect. Handlers may be sync
-    or async. Event callbacks are serialized; authorize calls run concurrently.
+    on_subscriptions_updated, on_disconnected, on_error and on_disconnect.
+    Handlers may be sync or async. Event callbacks are serialized; authorize
+    calls run concurrently.
     """
 
     def __init__(self, client: Client, handler: Any = None) -> None:
@@ -280,7 +281,12 @@ class Agent:
     @property
     def connected(self) -> bool:
         ws = self._ws
-        return ws is not None and getattr(ws, "close_code", None) is None
+        if ws is None:
+            return False
+        state = getattr(ws, "state", None)
+        if state is not None:
+            return getattr(state, "name", None) == "OPEN"
+        return getattr(ws, "close_code", None) is None
 
     async def run(self) -> None:
         """Keep the agent channel connected until close or a terminal error."""
@@ -461,9 +467,11 @@ class Agent:
                     saw_hello = True
                 self._handle_message(message)
         except ConnectionClosed as exc:
-            if exc.code == 4001:
+            rcvd = getattr(exc, "rcvd", None)
+            code = rcvd.code if rcvd is not None else getattr(exc, "code", None)
+            if code == 4001:
                 raise AgentReplacedError() from None
-            if exc.code == 4003:
+            if code == 4003:
                 raise KeyRevokedError() from None
             return saw_hello
         except Exception as exc:
@@ -474,6 +482,11 @@ class Agent:
             raise
         finally:
             self._ws = None
+            if getattr(getattr(ws, "state", None), "name", None) == "OPEN":
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
             self._reject_pending(DisconnectedError())
 
     def _handle_message(self, message: dict[str, Any]) -> None:

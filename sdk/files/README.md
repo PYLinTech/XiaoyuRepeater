@@ -75,8 +75,8 @@ python consumer.py
 
 1. 使用方程序用 API Key 调用 `POST /v1/rooms` 创建房间，得到 `ws_url` 和可选的 `webrtc_url`。
 2. 使用方程序把房间地址分发给自己的用户，并在地址中携带自己的鉴权参数。
-3. 使用方程序连接 `GET /v1/agent`，保持通道在线。
-4. 用户加入时，中继发送 `auth_request`，使用方程序在超时前回复 `auth_response`。
+3. 使用方程序连接 `GET /v1/agent`，保持通道与读循环并发在线（仅默认 `auth_mode="agent"` 需要）。
+4. 用户加入时（`agent` 模式），用户 WebSocket 的 **101 握手会阻塞等待** `/v1/agent` 返回 `auth_response`，因此读循环必须先于或并发于用户连接并自动应答 `allow`/`reason`，否则会死锁并在超时后返回 `504`。若房间创建时使用 `auth_mode="token"`，服务端直接按静态 `join_tokens` 放行，无需等待 `/v1/agent`。
 5. 通过后，用户加入房间，使用方程序收到 `user_joined`；用户离开时收到 `user_left`。
 6. 使用方程序关闭房间或用户主动退出后，相应连接结束。
 
@@ -93,7 +93,7 @@ python consumer.py
 
 ## HTTP 控制面
 
-`/v1` 下的使用方接口使用以下任一请求头：
+`/v1` 下的使用方接口与 `GET /v1/agent` 仅接受以下任一请求头（不支持 `?key=` 查询参数，传 query 会返回 `401`）：
 
 ```
 Authorization: Bearer <API Key>
@@ -209,7 +209,7 @@ X-Api-Key: <API Key>
 
 `all: true` 表示订阅当前及未来全部轨道，此时忽略 `track_ids`；空数组表示不订阅任何轨道。未发送过订阅命令的参与者默认订阅全部轨道。订阅只决定该参与者接收哪些轨道（不会收到自己发布的轨道）；首次协商完成前设置的订阅会在协商完成后生效。SDK 会等待 `subscriptions_updated` 或 `error` 后返回；等待期间通道断开则返回断开错误。
 
-`revision` 由 SDK 自动维护为单调递增整数，并在每次确认后吸收服务端版本。确认消息包含 `applied`（当前已挂载轨道）、`pending`（尚未发布或尚未同步的轨道）、`duplicate`（重复命令被幂等吸收）与 `stale`（命令版本低于服务端已保存版本、未生效）；SDK 遇到 `stale` 会带新版本自动重试一次。`hello.features` 标记服务端能力，当前为 `subscription_ack`、`subscription_snapshot` 与 `room_metadata`；`hello.rooms[].connections[].subscriptions` 是服务端保存的目标订阅状态，使用方重连后应据此对账。
+`revision` 由 SDK 自动维护为单调递增整数，并在每次确认后吸收服务端版本。确认消息包含 `applied`（当前已挂载轨道）、`pending`（尚未发布或尚未同步的轨道）、`duplicate`（重复命令被幂等吸收）与 `stale`（命令版本低于服务端已保存版本、未生效）；SDK 遇到 `stale` 会带新版本自动重试一次。`hello.features` 标记服务端能力，当前为 `subscription_ack`、`subscription_snapshot`、`room_metadata` 与 `disconnect_connection`；`hello.rooms[].connections[].subscriptions` 是服务端保存的目标订阅状态，使用方重连后应据此对账。
 
 ## 重连与关闭码
 

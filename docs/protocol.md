@@ -11,7 +11,7 @@
 
 ## 1. 使用方身份
 
-使用方调用 HTTP API 与连接鉴权通道时，必须携带 API 密钥，二选一：
+使用方调用 HTTP API（`/v1/*`）与连接鉴权通道（`/v1/agent`）时，必须通过请求头携带 API 密钥，二选一：
 
 ```http
 Authorization: Bearer <API密钥>
@@ -21,7 +21,7 @@ Authorization: Bearer <API密钥>
 X-Api-Key: <API密钥>
 ```
 
-密钥在控制台创建时只完整显示一次，服务端只保存哈希。密钥无效返回 `401`。
+**只认请求头**：通过 URL 查询参数（如 `?key=...`）传递 API Key 会一律返回 `401 missing_api_key`。密钥在控制台创建时只完整显示一次，服务端只保存哈希。密钥无效返回 `401`。
 
 ---
 
@@ -131,7 +131,7 @@ Upgrade: websocket
 Authorization: Bearer <API密钥>
 ```
 
-每个 API 密钥同时只保留一条鉴权通道。同一密钥的新连接会替换旧连接，旧连接收到关闭码 `4001`（`replaced by new connection`），未完成的鉴权请求按「使用方未连接」失败。
+只接受 `Authorization: Bearer <API密钥>` 或 `X-Api-Key: <API密钥>` 请求头，不认 `?key=` 查询参数（缺失请求头一律 `401`）。每个 API 密钥同时只保留一条鉴权通道。同一密钥的新连接会替换旧连接，旧连接收到关闭码 `4001`（`replaced by new connection`），未完成的鉴权请求按「使用方未连接」失败。
 
 连接成功后，服务端首先发送 `hello`：
 
@@ -230,7 +230,7 @@ Authorization: Bearer <API密钥>
 - 预算：query 与 headers 各自最多 32 个键、单值最多 2048 字节、总计最多 16KB，超出部分可能被截断或丢弃。
 - 服务端不记录这些值。
 
-使用方必须在 `XR_AUTH_TIMEOUT`（默认 10 秒）内回复同一 `request_id`。
+使用方必须在 `XR_AUTH_TIMEOUT`（默认 10 秒）内回复同一 `request_id`。注意：在默认 `auth_mode="agent"` 模式下，用户 `/v1/rooms/{id}/ws`（及 `/webrtc`）的 **WebSocket 101 握手升级会一直阻塞**，直到收到该 `auth_response` 放行后才返回 `101 Switching Protocols`；因此使用方程序的 `/v1/agent` 读循环必须保持并发在线并自动回复 `auth_response`，若在同一协程内先阻塞等待用户 WS 握手完成再去读取 `/v1/agent`，会导致死锁并在 `XR_AUTH_TIMEOUT` 后返回 `504 auth_timeout`。若改用 `auth_mode="token"`，服务端会直接本地校验 `join_tokens` 并完成 101 升级，不依赖 `/v1/agent`。
 
 ### 3.3 鉴权结果
 

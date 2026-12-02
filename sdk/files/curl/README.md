@@ -95,7 +95,7 @@ curl -sS -X DELETE "$XR_SERVER/v1/rooms/r_xxxxxxxxx" \
 
 ## 使用方通道
 
-使用方通道需要 WebSocket 客户端。以 websocat 为例（需另行安装）：
+使用方通道 `/v1/agent` 只接受 `Authorization: Bearer <API Key>` 或 `X-Api-Key: <API Key>` 请求头，不支持 `?key=` 查询参数（否则返回 `401`）。以 websocat 为例（需另行安装）：
 
 ```sh
 AGENT_URL="${XR_SERVER/http:/ws:}/v1/agent"
@@ -104,7 +104,7 @@ websocat -H="Authorization: Bearer $XR_API_KEY" "$AGENT_URL"
 
 `https://` 地址不会被上面的替换改成 `wss://`，请手动改为 `wss://` 后再连接。
 
-连接后先收到 `hello`。用户加入时会收到 `auth_request`，必须在超时前回复 `auth_response`。服务端每 20 秒发送 WebSocket 协议层 Ping，75 秒无读取活动会断开。完整控制消息见包根目录 `README.md`。
+连接后先收到 `hello`。在默认 `auth_mode="agent"` 模式下，用户加入时的 101 握手会阻塞直到收到 `auth_response`，因此读循环需并发运行并在超时前自动回复 `auth_response`（否则死锁并超时返回 `504`）。服务端每 20 秒发送 WebSocket 协议层 Ping，75 秒无读取活动会断开。完整控制消息见包根目录 `README.md`。
 
 ## 错误响应
 

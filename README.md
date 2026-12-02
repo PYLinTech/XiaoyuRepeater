@@ -130,7 +130,7 @@ cd web && npm install && npm run dev
 
 ## HTTP / WebSocket 接口
 
-使用方接口使用 `Authorization: Bearer <API密钥>`（也接受 `X-Api-Key`）。
+使用方接口（含 `GET /v1/agent`）仅接受 `Authorization: Bearer <API密钥>` 或 `X-Api-Key: <API密钥>` 请求头，不接受 `?key=` 查询参数（缺失请求头一律返回 `401`）。默认 `auth_mode="agent"` 下，用户加入的 101 握手会阻塞至 `/v1/agent` 回复 `auth_response`（需保持读循环并发在线）。
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |

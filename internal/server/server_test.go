@@ -808,3 +808,36 @@ func TestTokenRoomDoesNotNotifyAgentChannel(t *testing.T) {
 	case <-time.After(150 * time.Millisecond):
 	}
 }
+
+func TestAgentWSRejectsQueryKey(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	_, resp, err := websocket.DefaultDialer.Dial(wsBaseURL(env.ts.URL)+"/v1/agent?key="+url.QueryEscape(env.secret), nil)
+	if err == nil {
+		t.Fatal("expected /v1/agent?key= without auth header to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status=%v, want 401", resp)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(body), "missing_api_key") {
+		t.Fatalf("body=%s, want missing_api_key", body)
+	}
+
+	// Authorization: Bearer and X-Api-Key headers are accepted.
+	for _, h := range []http.Header{
+		{"Authorization": []string{"Bearer " + env.secret}},
+		{"X-Api-Key": []string{env.secret}},
+	} {
+		ws, hdrResp, dialErr := websocket.DefaultDialer.Dial(wsBaseURL(env.ts.URL)+"/v1/agent", h)
+		if dialErr != nil {
+			status := 0
+			if hdrResp != nil {
+				status = hdrResp.StatusCode
+			}
+			t.Fatalf("dial /v1/agent with header %v: %v (status=%d)", h, dialErr, status)
+		}
+		_ = ws.Close()
+	}
+}
