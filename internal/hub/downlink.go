@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	dropLogInterval    = 5 * time.Second
+	dropLogInterval     = 5 * time.Second
 	maxWriteErrorStreak = 5
 )
 
@@ -179,7 +179,7 @@ func (d *downlink) run() {
 				continue
 			}
 			writeErrors = 0
-			if d.video && !d.detectable && d.negotiated.Load() && d.pliIssued.Swap(false) {
+			if d.video && !d.detectable && d.negotiated.Load() && d.peer.connected.Load() && d.pliIssued.Swap(false) {
 				d.waiting.Store(false)
 			}
 		}
